@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LD19 Live Scan Map</title>
+<style>
+  :root{
+    --bg:#05080a;
+    --panel:#0a1210;
+    --grid:#123322;
+    --grid-dim:#0c2418;
+    --phos:#39ff88;
+    --phos-dim:#0e5c34;
+    --amber:#ffb000;
+    --cyan:#3ad6ff;
+    --red:#ff4d4d;
+    --text-dim:#5f9d7c;
+  }
+  html,body{
+    margin:0; padding:0; height:100%; background:var(--bg);
+    font-family:'Share Tech Mono','JetBrains Mono','Courier New',monospace;
+    color:var(--phos); overflow:hidden;
+  }
+  #wrap{ position:relative; width:100vw; height:100vh; }
+  canvas{ position:absolute; top:0; left:0; }
+
+  .hud{
+    position:absolute; z-index:5; color:var(--phos);
+    text-shadow:0 0 6px rgba(57,255,136,0.4);
+    pointer-events:none;
+  }
+  #status{ top:16px; left:16px; font-size:13px; letter-spacing:1px; pointer-events:auto;}
+  #status .led{
+    display:inline-block; width:9px; height:9px; border-radius:50%;
+    margin-right:8px; background:var(--red); box-shadow:0 0 6px var(--red);
+    vertical-align:middle;
+  }
+  #status .led.live{ background:var(--phos); box-shadow:0 0 8px var(--phos); animation:pulse 1.4s infinite; }
+  @keyframes pulse{ 0%,100%{opacity:1;} 50%{opacity:0.45;} }
+
+  #stats{
+    top:16px; right:16px; text-align:right; font-size:12px; line-height:1.7;
+    color:var(--text-dim);
+  }
+  #stats b{ color:var(--phos); font-weight:normal; }
+
+  #title{
+    bottom:16px; left:16px; font-size:11px; letter-spacing:2px; color:var(--text-dim);
+  }
+
+  #controls{
+    position:absolute; bottom:16px; right:16px; z-index:6;
+    background:rgba(6,14,10,0.85); border:1px solid var(--grid);
+    padding:10px 14px; font-size:11px; color:var(--text-dim);
+    display:flex; gap:14px; align-items:center; pointer-events:auto;
+    backdrop-filter:blur(2px);
+  }
+  #controls .grp{ display:flex; flex-direction:column; gap:4px; align-items:flex-start; }
+  #controls label{ letter-spacing:1px; }
+  #controls input[type=range]{ width:90px; accent-color:var(--phos); }
+  #controls button{
+    background:transparent; border:1px solid var(--phos-dim); color:var(--phos);
+    font-family:inherit; font-size:11px; letter-spacing:1px; padding:6px 10px;
+    cursor:pointer; transition:all .15s;
+  }
+  #controls button:hover{ background:var(--phos-dim); }
+  #controls button.active{ background:var(--phos); color:#05080a; }
+
+  #objects{
+    position:absolute; top:16px; left:16px; margin-top:34px; z-index:5;
+    font-size:11px; color:var(--text-dim); max-width:220px; pointer-events:none;
+  }
+  #objects .row{ margin-top:3px; }
+  #objects .row b{ color:var(--amber); font-weight:normal; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="scope"></canvas>
+
+  <div class="hud" id="status"><span class="led" id="led"></span><span id="statusText">CONNECTING...</span></div>
+
+  <div class="hud" id="objects"></div>
+
+  <div class="hud" id="stats">
+    <div>PPS <b id="pps">0</b></div>
+    <div>SCAN <b id="scanspeed">0</b>&deg;/s</div>
+    <div>PKT OK/BAD <b id="pktok">0</b>/<b id="pktbad">0</b></div>
+    <div>UPTIME <b id="uptime">0s</b></div>
+  </div>
+
+  <div class="hud" id="title">LD19 // LIVE SCAN MAP // ws://localhost:8765</div>
+
+  <div id="controls">
+    <div class="grp">
+      <label>RANGE <span id="rangeVal">6</span>m</label>
+      <input type="range" id="rangeSlider" min="1" max="12" value="6" step="1">
+    </div>
+    <div class="grp">
+      <label>MIN INTENSITY <span id="intVal">10</span></label>
+      <input type="range" id="intSlider" min="0" max="100" value="10" step="5">
+    </div>
+    <button id="flipBtn">FLIP</button>
+    <button id="pauseBtn">PAUSE</button>
+    <button id="clearBtn">CLEAR</button>
+  </div>
+</div>
+
+<script>
+// ---------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------
+const canvas = document.getElementById('scope');
+const ctx = canvas.getContext('2d');
+let W, H, cx, cy, scale; // pixels-per-mm derived from range setting
+
+let maxRangeM = 6;
+let minIntensityUI = 10;
+let flipped = false;
+let paused = false;
+
+let bins = [];              // [[angle_deg, dist_mm, intensity], ...]
+let sweepAngle = 0;
+let lastStats = {scan_speed_dps:0, packets_ok:0, packets_bad:0, points_total:0, uptime_s:0};
+let ppsWindow = [];          // timestamps for points/sec calc
+
+// each bin also gets a locally-tracked "freshness" for fade rendering
+const trail = new Map(); // key: rounded angle -> {dist, intensity, ts}
+
+function resize(){
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W; canvas.height = H;
+  cx = W/2; cy = H/2;
+  const minSide = Math.min(W, H);
+  scale = (minSide * 0.42) / (maxRangeM * 1000); // px per mm
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------
+let ws;
+function connect(){
+  ws = new WebSocket('ws://localhost:8765');
+  ws.onopen = () => {
+    document.getElementById('led').classList.add('live');
+    document.getElementById('statusText').textContent = 'LIVE';
+  };
+  ws.onclose = () => {
+    document.getElementById('led').classList.remove('live');
+    document.getElementById('statusText').textContent = 'DISCONNECTED - retrying...';
+    setTimeout(connect, 1500);
+  };
+  ws.onerror = () => { ws.close(); };
+  ws.onmessage = (event) => {
+    if (paused) return;
+    const msg = JSON.parse(event.data);
+    if (msg.type !== 'scan') return;
+    bins = msg.bins.filter(b => b[2] >= minIntensityUI);
+    lastStats = msg.stats;
+    sweepAngle = msg.stats.sweep_angle;
+
+    const now = performance.now();
+    for (const [angle, dist, inten] of bins){
+      trail.set(angle, {dist, inten, ts: now});
+    }
+    // points/sec bookkeeping
+    ppsWindow.push({t: now, n: bins.length});
+    while (ppsWindow.length && now - ppsWindow[0].t > 1000) ppsWindow.shift();
+  };
+}
+connect();
+
+// ---------------------------------------------------------------------
+// UI controls
+// ---------------------------------------------------------------------
+const rangeSlider = document.getElementById('rangeSlider');
+rangeSlider.addEventListener('input', () => {
+  maxRangeM = parseInt(rangeSlider.value, 10);
+  document.getElementById('rangeVal').textContent = maxRangeM;
+  resize();
+});
+const intSlider = document.getElementById('intSlider');
+intSlider.addEventListener('input', () => {
+  minIntensityUI = parseInt(intSlider.value, 10);
+  document.getElementById('intVal').textContent = minIntensityUI;
+});
+document.getElementById('flipBtn').addEventListener('click', (e) => {
+  flipped = !flipped;
+  e.target.classList.toggle('active', flipped);
+});
+document.getElementById('pauseBtn').addEventListener('click', (e) => {
+  paused = !paused;
+  e.target.textContent = paused ? 'RESUME' : 'PAUSE';
+  e.target.classList.toggle('active', paused);
+});
+document.getElementById('clearBtn').addEventListener('click', () => {
+  trail.clear(); bins = [];
+});
+
+// ---------------------------------------------------------------------
+// Polar helpers
+// ---------------------------------------------------------------------
+function toXY(angleDeg, distMm){
+  const a = angleDeg * Math.PI / 180;
+  let x = distMm * Math.cos(a);
+  let y = distMm * Math.sin(a);
+  if (flipped) x = -x;
+  return [cx + x*scale, cy + y*scale];
+}
+
+// ---------------------------------------------------------------------
+// Simple adjacent-bin clustering -> "objects"
+// ---------------------------------------------------------------------
+function clusterObjects(list){
+  if (list.length === 0) return [];
+  const sorted = [...list].sort((a,b) => a[0]-b[0]);
+  const clusters = [];
+  let current = [sorted[0]];
+
+  for (let i=1;i<sorted.length;i++){
+    const prev = current[current.length-1];
+    const cur = sorted[i];
+    const angleGap = cur[0] - prev[0];
+    const distGap = Math.abs(cur[1] - prev[1]);
+    if (angleGap <= 1.5 && distGap <= 200){
+      current.push(cur);
+    } else {
+      clusters.push(current);
+      current = [cur];
+    }
+  }
+  clusters.push(current);
+
+  return clusters
+    .filter(c => c.length >= 3) // ignore single stray points
+    .map(c => {
+      const midAngle = c[Math.floor(c.length/2)][0];
+      const avgDist = c.reduce((s,p)=>s+p[1],0) / c.length;
+      return { angle: midAngle, dist: avgDist, width: c.length };
+    })
+    .sort((a,b) => a.dist - b.dist)
+    .slice(0, 6);
+}
+
+// ---------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------
+function draw(){
+  requestAnimationFrame(draw);
+
+  // translucent overlay instead of full clear -> soft phosphor persistence
+  ctx.fillStyle = 'rgba(5,8,10,0.28)';
+  ctx.fillRect(0,0,W,H);
+
+  // range rings
+  ctx.strokeStyle = 'rgba(18,51,34,0.9)';
+  ctx.fillStyle = 'rgba(95,157,124,0.7)';
+  ctx.font = '10px monospace';
+  ctx.lineWidth = 1;
+  const ringCount = maxRangeM;
+  for (let r=1; r<=ringCount; r++){
+    const px = r*1000*scale;
+    ctx.beginPath();
+    ctx.arc(cx, cy, px, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.fillText(r + 'm', cx + 4, cy - px - 3);
+  }
+  // crosshair
+  ctx.beginPath();
+  ctx.moveTo(cx - ringCount*1000*scale, cy); ctx.lineTo(cx + ringCount*1000*scale, cy);
+  ctx.moveTo(cx, cy - ringCount*1000*scale); ctx.lineTo(cx, cy + ringCount*1000*scale);
+  ctx.strokeStyle = 'rgba(18,51,34,0.5)';
+  ctx.stroke();
+
+  // sweep beam
+  const sweepA = flipped ? -sweepAngle : sweepAngle;
+  const rad = sweepA * Math.PI/180;
+  const sweepLen = ringCount*1000*scale;
+  const grad = ctx.createLinearGradient(cx, cy, cx + Math.cos(rad)*sweepLen, cy + Math.sin(rad)*sweepLen);
+  grad.addColorStop(0, 'rgba(57,255,136,0.55)');
+  grad.addColorStop(1, 'rgba(57,255,136,0)');
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(rad)*sweepLen, cy + Math.sin(rad)*sweepLen);
+  ctx.stroke();
+
+  // points, faded by age
+  const now = performance.now();
+  for (const [angle, info] of trail){
+    const age = now - info.ts;
+    if (age > 700){ trail.delete(angle); continue; }
+    const [x,y] = toXY(angle, info.dist);
+    const alpha = Math.max(0, 1 - age/700);
+    const hue = 140 - Math.min(info.inten,255)/255*40; // brighter/greener with higher intensity
+    ctx.fillStyle = `hsla(${hue}, 100%, ${45+alpha*25}%, ${0.35+alpha*0.65})`;
+    ctx.fillRect(x-1.5, y-1.5, 3, 3);
+  }
+
+  // sensor origin
+  ctx.fillStyle = 'var(--cyan)';
+  ctx.fillStyle = '#3ad6ff';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 5, 0, Math.PI*2);
+  ctx.fill();
+
+  // clustered "objects"
+  const clusters = clusterObjects(bins);
+  const objDiv = document.getElementById('objects');
+  let html = '';
+  clusters.forEach((o, i) => {
+    const [x,y] = toXY(flipped ? -o.angle : o.angle, o.dist);
+    ctx.strokeStyle = '#ffb000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(x, y, 9, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.fillStyle = '#ffb000';
+    ctx.font = '10px monospace';
+    ctx.fillText(`${i+1}`, x+11, y-8);
+    html += `<div class="row"><b>${i+1}</b> ${(o.dist/1000).toFixed(2)}m @ ${o.angle.toFixed(0)}&deg;</div>`;
+  });
+  objDiv.innerHTML = clusters.length ? html : '';
+
+  // stats
+  const ppsNow = ppsWindow.reduce((s,w)=>s+w.n,0);
+  document.getElementById('pps').textContent = ppsNow;
+  document.getElementById('scanspeed').textContent = lastStats.scan_speed_dps ?? 0;
+  document.getElementById('pktok').textContent = lastStats.packets_ok ?? 0;
+  document.getElementById('pktbad').textContent = lastStats.packets_bad ?? 0;
+  document.getElementById('uptime').textContent = Math.floor(lastStats.uptime_s ?? 0) + 's';
+}
+draw();
+</script>
+</body>
+</html>
